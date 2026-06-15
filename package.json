@@ -1,0 +1,30 @@
+{
+  "name": "homework-review-sdk",
+  "version": "1.0.0",
+  "description": "知识付费平台作业点评流程 SDK - 支持作业提交、点评、返修、结果查询等完整链路",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build"
+  },
+  "keywords": [
+    "homework",
+    "review",
+    "edtech",
+    "knowledge-payment",
+    "sdk"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
