@@ -77,6 +77,8 @@ export interface Assignment {
   status: AssignmentStatus;
   exception: AssignmentException;
   reviewerId?: string;
+  reviewerAssignedAt?: number;
+  reviewerTimeoutAt?: number;
   deadline: number;
   resubmitCount: number;
   maxResubmits: number;
@@ -96,6 +98,7 @@ export interface AssignmentHistoryRecord {
   timestamp: number;
   action: string;
   operatorId: string;
+  operatorRole?: User['role'];
   detail?: string;
 }
 
@@ -119,6 +122,8 @@ export interface ReviewerProfile {
   currentLoad: number;
   categories: string[];
   enabled: boolean;
+  timeoutCount?: number;
+  avgReviewSeconds?: number;
 }
 
 export interface ProgressSummary {
@@ -132,8 +137,50 @@ export interface ProgressSummary {
   reviewed: number;
   read: number;
   expired: number;
+  reviewerTimeoutCount: number;
+  pendingForReview: number;
   avgScore?: number;
   avgReviewTimeSeconds?: number;
+}
+
+export enum WebhookDeliveryStatus {
+  PENDING = 'pending',
+  SUCCESS = 'success',
+  FAILED = 'failed',
+  RETRYING = 'retrying',
+}
+
+export interface WebhookConfig {
+  id: string;
+  url: string;
+  name?: string;
+  signingSecret: string;
+  eventWhitelist: CallbackEventType[];
+  enabled: boolean;
+  maxRetryAttempts: number;
+  timeoutMs: number;
+  createdAt: number;
+}
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  webhookId: string;
+  eventType: CallbackEventType;
+  assignmentId?: string;
+  batchId?: string;
+  url: string;
+  status: WebhookDeliveryStatus;
+  statusCode?: number;
+  attempt: number;
+  maxAttempts: number;
+  requestBody: string;
+  requestHeaders: Record<string, string>;
+  responseBody?: string;
+  errorMessage?: string;
+  sentAt?: number;
+  nextRetryAt?: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface SDKConfig {
@@ -143,6 +190,12 @@ export interface SDKConfig {
   defaultMaxResubmits?: number;
   reviewerStrategy?: ReviewerLoadBalanceStrategy;
   callbackTimeoutMs?: number;
+  reviewerTimeoutThresholdMs?: number;
+  webhookDefaults?: {
+    maxRetryAttempts?: number;
+    timeoutMs?: number;
+    baseBackoffMs?: number;
+  };
 }
 
 export interface SDKResult<T = unknown> {
@@ -151,14 +204,54 @@ export interface SDKResult<T = unknown> {
   error?: {
     code: string;
     message: string;
+    suggestion: string;
+    httpStatus?: number;
     details?: unknown;
   };
 }
 
+export interface ListPage<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
+export interface AssignmentListQuery {
+  batchId?: string;
+  studentId?: string;
+  reviewerId?: string;
+  statuses?: AssignmentStatus[];
+  exceptions?: AssignmentException[];
+  includeExpired?: boolean;
+  onlyTimeout?: boolean;
+  submittedBefore?: number;
+  submittedAfter?: number;
+  keyword?: string;
+}
+
+export interface AssignmentPageQuery extends AssignmentListQuery {
+  page?: number;
+  pageSize?: number;
+  orderBy?: 'createdAt' | 'submittedAt' | 'updatedAt' | 'deadline';
+  orderDirection?: 'asc' | 'desc';
+}
+
 export interface IStorage {
   getAssignment(id: string): Promise<Assignment | undefined>;
+  batchGetAssignments(ids: string[]): Promise<Assignment[]>;
   saveAssignment(assignment: Assignment): Promise<void>;
+  batchSaveAssignments(assignments: Assignment[]): Promise<void>;
   listAssignments(filters?: Partial<Assignment>): Promise<Assignment[]>;
+  listAssignmentsByQuery(query: AssignmentListQuery): Promise<Assignment[]>;
+  listAssignmentsPaginated(query: AssignmentPageQuery): Promise<ListPage<Assignment>>;
+  countAssignments(query: AssignmentListQuery): Promise<number>;
+  updateAssignmentException(
+    id: string,
+    exception: AssignmentException,
+    historyRecord?: AssignmentHistoryRecord
+  ): Promise<void>;
 
   getBatch(id: string): Promise<Batch | undefined>;
   saveBatch(batch: Batch): Promise<void>;
@@ -171,6 +264,22 @@ export interface IStorage {
   getTemplate(id: string): Promise<CommentTemplate | undefined>;
   saveTemplate(template: CommentTemplate): Promise<void>;
   listTemplates(category?: string): Promise<CommentTemplate[]>;
+
+  registerWebhook(config: Omit<WebhookConfig, 'id' | 'createdAt'>): Promise<WebhookConfig>;
+  getWebhook(id: string): Promise<WebhookConfig | undefined>;
+  listWebhooks(): Promise<WebhookConfig[]>;
+  updateWebhook(id: string, patch: Partial<WebhookConfig>): Promise<WebhookConfig | undefined>;
+  deleteWebhook(id: string): Promise<boolean>;
+
+  saveDeliveryRecord(record: WebhookDeliveryRecord): Promise<void>;
+  getDeliveryRecord(id: string): Promise<WebhookDeliveryRecord | undefined>;
+  listDeliveryRecords(filters?: {
+    webhookId?: string;
+    eventType?: CallbackEventType;
+    status?: WebhookDeliveryStatus;
+    assignmentId?: string;
+    limit?: number;
+  }): Promise<WebhookDeliveryRecord[]>;
 }
 
 export enum CallbackEventType {
@@ -179,12 +288,15 @@ export enum CallbackEventType {
   ASSIGNMENT_REVIEWED = 'assignment.reviewed',
   ASSIGNMENT_READ = 'assignment.read',
   ASSIGNMENT_EXPIRED = 'assignment.expired',
+  ASSIGNMENT_REVIEWER_TIMEOUT = 'assignment.reviewer_timeout',
+  ASSIGNMENT_REASSIGNED = 'assignment.reassigned',
   BATCH_CREATED = 'batch.created',
   REVIEWER_ASSIGNED = 'reviewer.assigned',
   REMINDER_SENT = 'reminder.sent',
 }
 
 export interface CallbackEvent {
+  id: string;
   type: CallbackEventType;
   timestamp: number;
   assignmentId?: string;
@@ -221,6 +333,13 @@ export interface AssignReviewerParams {
   category?: string;
 }
 
+export interface ReassignReviewerParams {
+  assignmentId: string;
+  newReviewerId?: string;
+  category?: string;
+  reason?: string;
+}
+
 export interface ReviewAssignmentParams {
   assignmentId: string;
   reviewerId: string;
@@ -255,4 +374,24 @@ export interface SDKContext {
   operatorId: string;
   operatorRole: User['role'];
   traceId?: string;
+  operatorName?: string;
+}
+
+export interface ReviewerTimeoutSummary {
+  reviewerId: string;
+  reviewerName?: string;
+  totalAssigned: number;
+  timeoutCount: number;
+  totalReviewed: number;
+  avgReviewSeconds?: number;
+  timeoutRate?: number;
+}
+
+export interface RegisterWebhookParams {
+  url: string;
+  name?: string;
+  signingSecret: string;
+  eventWhitelist: CallbackEventType[];
+  maxRetryAttempts?: number;
+  timeoutMs?: number;
 }

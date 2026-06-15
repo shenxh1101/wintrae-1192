@@ -17,8 +17,8 @@ export class TemplateService {
     },
     ctx: SDKContext
   ): Promise<CommentTemplate> {
-    throwIf(!params.name, ErrorCode.INVALID_PARAMS, 'Template name is required');
-    throwIf(!params.content, ErrorCode.INVALID_PARAMS, 'Template content is required');
+    throwIf(!params.name, ErrorCode.INVALID_PARAMS, '模板名称不能为空');
+    throwIf(!params.content, ErrorCode.INVALID_PARAMS, '模板内容不能为空');
 
     const template: CommentTemplate = {
       id: generateId('tpl'),
@@ -35,7 +35,7 @@ export class TemplateService {
 
   async getTemplate(id: string): Promise<CommentTemplate> {
     const template = await this.storage.getTemplate(id);
-    return requireDefined(template, ErrorCode.NOT_FOUND, `Template ${id} not found`);
+    return requireDefined(template, ErrorCode.NOT_FOUND, `评语模板 ${id} 不存在`);
   }
 
   async listTemplates(category?: string): Promise<CommentTemplate[]> {

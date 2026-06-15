@@ -10,10 +10,11 @@ import type {
   ResubmitAssignmentParams,
   SDKContext,
   SubmitAssignmentParams,
+  User,
 } from '../types';
 import { generateId, now } from '../utils/id';
 import { throwIf, requireDefined, SDKError, ErrorCode } from '../utils/result';
-import { BatchService } from './BatchService';
+import type { BatchService } from './BatchService';
 
 export class AssignmentService {
   constructor(
@@ -28,10 +29,19 @@ export class AssignmentService {
     params: SubmitAssignmentParams,
     ctx: SDKContext
   ): Promise<Assignment> {
-    throwIf(!params.batchId, ErrorCode.INVALID_PARAMS, 'batchId is required');
-    throwIf(!params.studentId, ErrorCode.INVALID_PARAMS, 'studentId is required');
-    throwIf(!params.title, ErrorCode.INVALID_PARAMS, 'title is required');
-    throwIf(!params.content, ErrorCode.INVALID_PARAMS, 'content is required');
+    throwIf(!params.batchId, ErrorCode.INVALID_PARAMS, 'batchId 不能为空');
+    throwIf(!params.studentId, ErrorCode.INVALID_PARAMS, 'studentId 不能为空');
+    throwIf(!params.title, ErrorCode.INVALID_PARAMS, '作业标题不能为空');
+    throwIf(!params.content, ErrorCode.INVALID_PARAMS, '作业内容不能为空');
+
+    if (ctx.operatorRole === 'student') {
+      throwIf(
+        params.studentId !== ctx.operatorId,
+        ErrorCode.PERMISSION_OPERATOR_MISMATCH,
+        '提交作业的 studentId 与当前登录账号不一致',
+        { declared: params.studentId, actual: ctx.operatorId }
+      );
+    }
 
     const batch = await this.batchService.getBatch(params.batchId);
 
@@ -59,7 +69,7 @@ export class AssignmentService {
       submittedAt: now(),
       updatedAt: now(),
       history: [
-        this.makeHistory('submitted', ctx.operatorId, 'Initial submission'),
+        this.makeHistoryWithRole('submitted', ctx.operatorId, ctx.operatorRole, '首次提交作业'),
       ],
     };
 
@@ -78,13 +88,25 @@ export class AssignmentService {
     throwIf(
       assignment.status !== AssignmentStatus.RETURNED,
       ErrorCode.STATUS_CONFLICT,
-      `Cannot resubmit: assignment status is ${assignment.status}, expected returned`
+      `当前状态「${assignment.status}」无法重交`,
+      undefined,
+      '只有被退回的作业可以执行重交'
     );
     throwIf(
       assignment.resubmitCount >= assignment.maxResubmits,
       ErrorCode.RESUBMIT_LIMIT_EXCEEDED,
-      `Max resubmits (${assignment.maxResubmits}) exceeded`
+      undefined,
+      { current: assignment.resubmitCount, max: assignment.maxResubmits }
     );
+
+    if (ctx.operatorRole === 'student') {
+      throwIf(
+        assignment.studentId !== ctx.operatorId,
+        ErrorCode.PERMISSION_NOT_STUDENT,
+        '重交作业只能由作业本人执行',
+        { assignmentStudent: assignment.studentId, operatorId: ctx.operatorId }
+      );
+    }
 
     this.checkDeadline(assignment);
 
@@ -101,9 +123,15 @@ export class AssignmentService {
 
     assignment.status = AssignmentStatus.RESUBMITTED;
     assignment.resubmitCount += 1;
+    assignment.exception = AssignmentException.NONE;
     assignment.updatedAt = now();
     assignment.history.push(
-      this.makeHistory('resubmitted', ctx.operatorId, `Resubmission #${assignment.resubmitCount}`)
+      this.makeHistoryWithRole(
+        'resubmitted',
+        ctx.operatorId,
+        ctx.operatorRole,
+        `第 ${assignment.resubmitCount} 次重交`
+      )
     );
 
     await this.storage.saveAssignment(assignment);
@@ -116,11 +144,26 @@ export class AssignmentService {
     ctx: SDKContext
   ): Promise<Assignment> {
     const assignment = await this.getAssignment(assignmentId);
+
+    if (ctx.operatorRole === 'student') {
+      throwIf(
+        assignment.studentId !== ctx.operatorId,
+        ErrorCode.PERMISSION_NOT_STUDENT,
+        '只有作业本人可以上传附件',
+        { assignmentStudent: assignment.studentId, operatorId: ctx.operatorId }
+      );
+    }
+
     const built = this.buildAttachments([attachment], ctx.operatorId)[0];
     assignment.attachments.push(built);
     assignment.updatedAt = now();
     assignment.history.push(
-      this.makeHistory('attach', ctx.operatorId, `Attached file: ${attachment.name}`)
+      this.makeHistoryWithRole(
+        'attach',
+        ctx.operatorId,
+        ctx.operatorRole,
+        `上传附件：${attachment.name}`
+      )
     );
     await this.storage.saveAssignment(assignment);
     return assignment;
@@ -128,7 +171,7 @@ export class AssignmentService {
 
   async getAssignment(id: string): Promise<Assignment> {
     const assignment = await this.storage.getAssignment(id);
-    return requireDefined(assignment, ErrorCode.NOT_FOUND, `Assignment ${id} not found`);
+    return requireDefined(assignment, ErrorCode.NOT_FOUND, `作业 ${id} 不存在或已被删除`);
   }
 
   async listAssignments(filters?: Partial<Assignment>): Promise<Assignment[]> {
@@ -140,12 +183,22 @@ export class AssignmentService {
     await this.storage.saveAssignment(assignment);
   }
 
+  setReviewerAssignedAt(assignment: Assignment): Assignment {
+    if (!assignment.reviewerAssignedAt) {
+      assignment.reviewerAssignedAt = now();
+    }
+    return assignment;
+  }
+
   checkDeadline(assignment: Assignment): void {
     if (assignment.status === AssignmentStatus.EXPIRED) {
-      throw new SDKError(ErrorCode.DEADLINE_EXCEEDED, 'Assignment has expired');
+      throw new SDKError(ErrorCode.DEADLINE_EXCEEDED, '该作业已被标记为过期，无法再操作');
     }
     if (now() > assignment.deadline) {
-      throw new SDKError(ErrorCode.DEADLINE_EXCEEDED, 'Submission deadline has passed');
+      throw new SDKError(
+        ErrorCode.DEADLINE_EXCEEDED,
+        `已超过截止时间（${new Date(assignment.deadline).toLocaleString()}）`
+      );
     }
   }
 
@@ -162,7 +215,9 @@ export class AssignmentService {
       throwIf(
         a.size > this.maxAttachmentSize,
         ErrorCode.ATTACHMENT_TOO_LARGE,
-        `Attachment ${a.name} exceeds size limit (${this.maxAttachmentSize} bytes)`
+        `附件「${a.name}」大小超过限制`,
+        { size: a.size, limit: this.maxAttachmentSize },
+        `单个附件最大 ${(this.maxAttachmentSize / 1024 / 1024).toFixed(0)}MB，请压缩后重新上传`
       );
       return {
         ...a,
@@ -175,5 +230,14 @@ export class AssignmentService {
 
   makeHistory(action: string, operatorId: string, detail?: string): AssignmentHistoryRecord {
     return { timestamp: now(), action, operatorId, detail };
+  }
+
+  makeHistoryWithRole(
+    action: string,
+    operatorId: string,
+    operatorRole: User['role'],
+    detail?: string
+  ): AssignmentHistoryRecord {
+    return { timestamp: now(), action, operatorId, operatorRole, detail };
   }
 }

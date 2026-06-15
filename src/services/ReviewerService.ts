@@ -4,9 +4,12 @@ import type {
   ReviewerLoadBalanceStrategy,
   Assignment,
   AssignReviewerParams,
+  ReassignReviewerParams,
   SDKContext,
+  ReviewerTimeoutSummary,
 } from '../types';
 import { throwIf, requireDefined, ErrorCode } from '../utils/result';
+import { now } from '../utils/id';
 
 export class ReviewerService {
   private roundRobinCounter = 0;
@@ -20,9 +23,9 @@ export class ReviewerService {
     profile: Omit<ReviewerProfile, 'currentLoad' | 'enabled'> & { enabled?: boolean },
     _ctx: SDKContext
   ): Promise<ReviewerProfile> {
-    throwIf(!profile.id, ErrorCode.INVALID_PARAMS, 'Reviewer id is required');
-    throwIf(!profile.name, ErrorCode.INVALID_PARAMS, 'Reviewer name is required');
-    throwIf(profile.capacity <= 0, ErrorCode.INVALID_PARAMS, 'Capacity must be positive');
+    throwIf(!profile.id, ErrorCode.INVALID_PARAMS, '点评人 ID 不能为空');
+    throwIf(!profile.name, ErrorCode.INVALID_PARAMS, '点评人姓名不能为空');
+    throwIf(profile.capacity <= 0, ErrorCode.INVALID_PARAMS, '点评容量必须大于 0');
 
     const reviewer: ReviewerProfile = {
       id: profile.id,
@@ -31,6 +34,8 @@ export class ReviewerService {
       currentLoad: 0,
       categories: profile.categories ?? [],
       enabled: profile.enabled ?? true,
+      timeoutCount: 0,
+      avgReviewSeconds: undefined,
     };
 
     await this.storage.saveReviewer(reviewer);
@@ -39,7 +44,7 @@ export class ReviewerService {
 
   async getReviewer(id: string): Promise<ReviewerProfile> {
     const reviewer = await this.storage.getReviewer(id);
-    return requireDefined(reviewer, ErrorCode.NOT_FOUND, `Reviewer ${id} not found`);
+    return requireDefined(reviewer, ErrorCode.NOT_FOUND, `点评人 ${id} 不存在或已停用`);
   }
 
   async listReviewers(category?: string): Promise<ReviewerProfile[]> {
@@ -55,7 +60,13 @@ export class ReviewerService {
 
     if (params.reviewerId) {
       const reviewer = await this.getReviewer(params.reviewerId);
-      throwIf(!reviewer.enabled, ErrorCode.REVIEWER_UNAVAILABLE, `Reviewer ${reviewer.id} is disabled`);
+      throwIf(!reviewer.enabled, ErrorCode.REVIEWER_DISABLED, `点评人「${reviewer.name}」已被停用`);
+      throwIf(
+        reviewer.currentLoad >= reviewer.capacity,
+        ErrorCode.REVIEWER_CAPACITY_FULL,
+        `点评人「${reviewer.name}」当前负载已满`,
+        { current: reviewer.currentLoad, capacity: reviewer.capacity }
+      );
       reviewerId = reviewer.id;
     } else {
       reviewerId = await this.pickReviewer(params.category);
@@ -67,6 +78,44 @@ export class ReviewerService {
 
     assignment.reviewerId = reviewerId;
     await this.incrementLoad(reviewerId);
+    return assignment;
+  }
+
+  async reassignReviewer(
+    assignment: Assignment,
+    params: ReassignReviewerParams,
+    ctx: SDKContext
+  ): Promise<Assignment> {
+    throwIf(
+      ctx.operatorRole !== 'admin',
+      ErrorCode.PERMISSION_NOT_ADMIN,
+      undefined,
+      undefined,
+      '点评人改派仅管理员可执行'
+    );
+
+    const oldReviewerId = assignment.reviewerId;
+    let newReviewerId: string;
+
+    if (params.newReviewerId) {
+      const reviewer = await this.getReviewer(params.newReviewerId);
+      throwIf(!reviewer.enabled, ErrorCode.REVIEWER_DISABLED, `点评人「${reviewer.name}」已被停用`);
+      newReviewerId = reviewer.id;
+    } else {
+      newReviewerId = await this.pickReviewer(params.category);
+    }
+
+    if (oldReviewerId && oldReviewerId !== newReviewerId) {
+      await this.decrementLoad(oldReviewerId);
+    }
+    if (!oldReviewerId || oldReviewerId !== newReviewerId) {
+      await this.incrementLoad(newReviewerId);
+    }
+
+    assignment.reviewerId = newReviewerId;
+    assignment.reviewerAssignedAt = now();
+    assignment.reviewerTimeoutAt = undefined;
+
     return assignment;
   }
 
@@ -82,11 +131,78 @@ export class ReviewerService {
     await this.storage.saveReviewer(reviewer);
   }
 
+  async updateReviewStats(reviewerId: string, reviewedAssignment: Assignment): Promise<void> {
+    const reviewer = await this.getReviewer(reviewerId);
+    if (reviewedAssignment.submittedAt && reviewedAssignment.reviewedAt) {
+      const duration = (reviewedAssignment.reviewedAt - reviewedAssignment.submittedAt) / 1000;
+      const totalReviewed = (reviewer.timeoutCount ?? 0) + 1;
+      const currentTotal = (reviewer.avgReviewSeconds ?? 0) * ((reviewer.timeoutCount ?? 0));
+      reviewer.avgReviewSeconds = Math.round((currentTotal + duration) / Math.max(1, totalReviewed));
+    }
+    await this.storage.saveReviewer(reviewer);
+  }
+
+  async incrementTimeoutCount(reviewerId: string): Promise<void> {
+    const reviewer = await this.getReviewer(reviewerId);
+    reviewer.timeoutCount = (reviewer.timeoutCount ?? 0) + 1;
+    await this.storage.saveReviewer(reviewer);
+  }
+
+  async getTimeoutSummary(assignments: Assignment[]): Promise<ReviewerTimeoutSummary[]> {
+    const reviewerMap = new Map<string, ReviewerTimeoutSummary>();
+    for (const a of assignments) {
+      if (!a.reviewerId) continue;
+      if (!reviewerMap.has(a.reviewerId)) {
+        reviewerMap.set(a.reviewerId, {
+          reviewerId: a.reviewerId,
+          totalAssigned: 0,
+          timeoutCount: 0,
+          totalReviewed: 0,
+        });
+      }
+      const s = reviewerMap.get(a.reviewerId)!;
+      s.totalAssigned += 1;
+      if (a.exception === ('reviewer_timeout' as unknown)) {
+        s.timeoutCount += 1;
+      }
+      if (a.reviewedAt) {
+        s.totalReviewed += 1;
+      }
+    }
+
+    const reviewers = await Promise.all(
+      Array.from(reviewerMap.keys()).map((id) =>
+        this.storage.getReviewer(id).catch(() => undefined)
+      )
+    );
+    const reviewerProfiles = new Map<string, ReviewerProfile>();
+    for (const r of reviewers) if (r) reviewerProfiles.set(r.id, r);
+
+    for (const s of reviewerMap.values()) {
+      const p = reviewerProfiles.get(s.reviewerId);
+      if (p) {
+        s.reviewerName = p.name;
+        s.avgReviewSeconds = p.avgReviewSeconds;
+        s.timeoutCount = Math.max(s.timeoutCount, p.timeoutCount ?? 0);
+      }
+      if (s.totalAssigned > 0) {
+        s.timeoutRate = Math.round((s.timeoutCount / s.totalAssigned) * 10000) / 100;
+      }
+    }
+    return Array.from(reviewerMap.values()).sort((a, b) => b.timeoutCount - a.timeoutCount);
+  }
+
   private async pickReviewer(category?: string): Promise<string> {
     const reviewers = await this.storage.listReviewers(category);
     const available = reviewers.filter((r) => r.enabled && r.currentLoad < r.capacity);
 
-    throwIf(available.length === 0, ErrorCode.REVIEWER_UNAVAILABLE, 'No available reviewer found');
+    throwIf(
+      available.length === 0,
+      ErrorCode.REVIEWER_UNAVAILABLE,
+      category ? `「${category}」分类下暂无可用点评人` : undefined,
+      { category },
+      '请稍后重试，或联系管理员补充该分类下的点评人名额'
+    );
 
     switch (this.strategy) {
       case 'least_loaded':

@@ -19,8 +19,8 @@ export class BatchService {
     params: CreateBatchParams,
     _ctx: SDKContext
   ): Promise<Batch> {
-    throwIf(!params.name, ErrorCode.INVALID_PARAMS, 'Batch name is required');
-    throwIf(!params.createdBy, ErrorCode.INVALID_PARAMS, 'createdBy is required');
+    throwIf(!params.name, ErrorCode.INVALID_PARAMS, '批次名称不能为空');
+    throwIf(!params.createdBy, ErrorCode.INVALID_PARAMS, 'createdBy 不能为空');
 
     const batch: Batch = {
       id: generateId('batch'),
@@ -41,7 +41,7 @@ export class BatchService {
 
   async getBatch(id: string): Promise<Batch> {
     const batch = await this.storage.getBatch(id);
-    return requireDefined(batch, ErrorCode.NOT_FOUND, `Batch ${id} not found`);
+    return requireDefined(batch, ErrorCode.NOT_FOUND, `批次 ${id} 不存在或已被删除`);
   }
 
   async listBatches(): Promise<Batch[]> {
@@ -86,15 +86,35 @@ export class BatchService {
   }
 
   validateScoringConfig(config: ScoringItemConfig[]): void {
-    throwIf(!Array.isArray(config) || config.length === 0, ErrorCode.INVALID_PARAMS, 'Scoring config must be non-empty array');
+    throwIf(
+      !Array.isArray(config) || config.length === 0,
+      ErrorCode.INVALID_PARAMS,
+      '评分配置必须是非空数组'
+    );
 
     const totalWeight = config.reduce((sum, item) => {
-      throwIf(!item.id || !item.name, ErrorCode.INVALID_PARAMS, 'Each scoring item must have id and name');
-      throwIf(item.maxScore <= 0, ErrorCode.INVALID_PARAMS, `Item ${item.name} maxScore must be positive`);
-      throwIf(item.weight < 0 || item.weight > 1, ErrorCode.INVALID_PARAMS, `Item ${item.name} weight must be in [0, 1]`);
+      throwIf(
+        !item.id || !item.name,
+        ErrorCode.INVALID_PARAMS,
+        '每个评分项必须包含 id 和 name'
+      );
+      throwIf(
+        item.maxScore <= 0,
+        ErrorCode.INVALID_PARAMS,
+        `「${item.name}」的满分必须大于 0`
+      );
+      throwIf(
+        item.weight < 0 || item.weight > 1,
+        ErrorCode.INVALID_PARAMS,
+        `「${item.name}」的权重必须在 [0, 1] 区间内`
+      );
       return sum + item.weight;
     }, 0);
 
-    throwIf(Math.abs(totalWeight - 1) > 0.001, ErrorCode.INVALID_PARAMS, 'Scoring weights must sum to 1');
+    throwIf(
+      Math.abs(totalWeight - 1) > 0.001,
+      ErrorCode.INVALID_PARAMS,
+      `各评分项权重之和必须为 1，当前为 ${totalWeight.toFixed(3)}`
+    );
   }
 }
