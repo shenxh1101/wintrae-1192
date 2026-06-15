@@ -238,17 +238,18 @@ export class DatabaseStorageAdapter implements IStorage {
       categories: JSON.parse(String(row.categories ?? '[]')),
       enabled: Boolean(row.enabled),
       timeoutCount: Number(row.timeout_count ?? 0),
+      completedReviewCount: Number(row.completed_review_count ?? 0),
       avgReviewSeconds: row.avg_review_seconds ? Number(row.avg_review_seconds) : undefined,
     };
   }
 
   async saveReviewer(reviewer: ReviewerProfile): Promise<void> {
     await this.dbPool.execute(
-      `INSERT INTO reviewers (id, name, capacity, current_load, categories, enabled, timeout_count, avg_review_seconds)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO reviewers (id, name, capacity, current_load, categories, enabled, timeout_count, completed_review_count, avg_review_seconds)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE name = VALUES(name), capacity = VALUES(capacity), current_load = VALUES(current_load),
          categories = VALUES(categories), enabled = VALUES(enabled), timeout_count = VALUES(timeout_count),
-         avg_review_seconds = VALUES(avg_review_seconds)`,
+         completed_review_count = VALUES(completed_review_count), avg_review_seconds = VALUES(avg_review_seconds)`,
       [
         reviewer.id,
         reviewer.name,
@@ -257,6 +258,7 @@ export class DatabaseStorageAdapter implements IStorage {
         JSON.stringify(reviewer.categories),
         reviewer.enabled ? 1 : 0,
         reviewer.timeoutCount ?? 0,
+        reviewer.completedReviewCount ?? 0,
         reviewer.avgReviewSeconds ?? null,
       ]
     );

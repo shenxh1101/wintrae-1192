@@ -123,6 +123,7 @@ export interface ReviewerProfile {
   categories: string[];
   enabled: boolean;
   timeoutCount?: number;
+  completedReviewCount?: number;
   avgReviewSeconds?: number;
 }
 

@@ -8,6 +8,7 @@ import type {
   SDKContext,
   ReviewerTimeoutSummary,
 } from '../types';
+import { AssignmentException } from '../types';
 import { throwIf, requireDefined, ErrorCode } from '../utils/result';
 import { now } from '../utils/id';
 
@@ -35,6 +36,7 @@ export class ReviewerService {
       categories: profile.categories ?? [],
       enabled: profile.enabled ?? true,
       timeoutCount: 0,
+      completedReviewCount: 0,
       avgReviewSeconds: undefined,
     };
 
@@ -133,11 +135,13 @@ export class ReviewerService {
 
   async updateReviewStats(reviewerId: string, reviewedAssignment: Assignment): Promise<void> {
     const reviewer = await this.getReviewer(reviewerId);
-    if (reviewedAssignment.submittedAt && reviewedAssignment.reviewedAt) {
-      const duration = (reviewedAssignment.reviewedAt - reviewedAssignment.submittedAt) / 1000;
-      const totalReviewed = (reviewer.timeoutCount ?? 0) + 1;
-      const currentTotal = (reviewer.avgReviewSeconds ?? 0) * ((reviewer.timeoutCount ?? 0));
-      reviewer.avgReviewSeconds = Math.round((currentTotal + duration) / Math.max(1, totalReviewed));
+    const anchor = reviewedAssignment.reviewerAssignedAt ?? reviewedAssignment.submittedAt;
+    if (anchor && reviewedAssignment.reviewedAt) {
+      const duration = (reviewedAssignment.reviewedAt - anchor) / 1000;
+      const prevCount = reviewer.completedReviewCount ?? 0;
+      const prevTotal = (reviewer.avgReviewSeconds ?? 0) * prevCount;
+      reviewer.completedReviewCount = prevCount + 1;
+      reviewer.avgReviewSeconds = Math.round((prevTotal + duration) / Math.max(1, reviewer.completedReviewCount));
     }
     await this.storage.saveReviewer(reviewer);
   }
@@ -150,6 +154,8 @@ export class ReviewerService {
 
   async getTimeoutSummary(assignments: Assignment[]): Promise<ReviewerTimeoutSummary[]> {
     const reviewerMap = new Map<string, ReviewerTimeoutSummary>();
+    const reviewerDurations = new Map<string, number[]>();
+
     for (const a of assignments) {
       if (!a.reviewerId) continue;
       if (!reviewerMap.has(a.reviewerId)) {
@@ -159,14 +165,19 @@ export class ReviewerService {
           timeoutCount: 0,
           totalReviewed: 0,
         });
+        reviewerDurations.set(a.reviewerId, []);
       }
       const s = reviewerMap.get(a.reviewerId)!;
       s.totalAssigned += 1;
-      if (a.exception === ('reviewer_timeout' as unknown)) {
+      if (a.exception === AssignmentException.REVIEWER_TIMEOUT) {
         s.timeoutCount += 1;
       }
       if (a.reviewedAt) {
         s.totalReviewed += 1;
+        const anchor = a.reviewerAssignedAt ?? a.submittedAt;
+        if (anchor && a.reviewedAt) {
+          reviewerDurations.get(a.reviewerId)!.push((a.reviewedAt - anchor) / 1000);
+        }
       }
     }
 
@@ -182,8 +193,14 @@ export class ReviewerService {
       const p = reviewerProfiles.get(s.reviewerId);
       if (p) {
         s.reviewerName = p.name;
-        s.avgReviewSeconds = p.avgReviewSeconds;
         s.timeoutCount = Math.max(s.timeoutCount, p.timeoutCount ?? 0);
+      }
+      const durations = reviewerDurations.get(s.reviewerId) ?? [];
+      if (durations.length > 0) {
+        const sum = durations.reduce((acc, d) => acc + d, 0);
+        s.avgReviewSeconds = Math.round(sum / durations.length);
+      } else if (p?.avgReviewSeconds !== undefined) {
+        s.avgReviewSeconds = p.avgReviewSeconds;
       }
       if (s.totalAssigned > 0) {
         s.timeoutRate = Math.round((s.timeoutCount / s.totalAssigned) * 10000) / 100;

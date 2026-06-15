@@ -154,7 +154,7 @@ export class RedisStorageAdapter implements IStorage {
     pipe.zadd(STUDENT_ASSIGNMENTS_ZSET + assignment.studentId, assignment.createdAt, assignment.id);
     pipe.expire(STUDENT_ASSIGNMENTS_ZSET + assignment.studentId, INDEX_TTL_SECONDS);
     if (assignment.reviewerId) {
-      pipe.zadd(REVIEWER_ASSIGNMENTS_ZSET + assignment.reviewerId, assignment.createdAt, assignment.reviewerId);
+      pipe.zadd(REVIEWER_ASSIGNMENTS_ZSET + assignment.reviewerId, assignment.createdAt, assignment.id);
       pipe.expire(REVIEWER_ASSIGNMENTS_ZSET + assignment.reviewerId, INDEX_TTL_SECONDS);
     }
     pipe.sadd(STATUS_ASSIGNMENTS_SET + assignment.status, assignment.id);

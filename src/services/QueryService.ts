@@ -162,8 +162,8 @@ export class QueryService {
         ErrorCode.PERMISSION_NOT_REVIEWER
       );
     }
-    const all = await this.storage.listAssignmentsByQuery(query);
-    await this.refreshStatuses(all);
+    const raw = await this.storage.listAssignmentsByQuery(query);
+    const all = await this.refreshStatuses(raw);
 
     const page = Math.max(1, query.page ?? 1);
     const pageSize = Math.max(1, Math.min(500, query.pageSize ?? 20));
@@ -216,8 +216,9 @@ export class QueryService {
           totalScore += a.totalScore;
           reviewedCount += 1;
         }
-        if (a.submittedAt && a.reviewedAt) {
-          totalReviewTime += (a.reviewedAt - a.submittedAt) / 1000;
+        const anchor = a.reviewerAssignedAt ?? a.submittedAt;
+        if (anchor && a.reviewedAt) {
+          totalReviewTime += (a.reviewedAt - anchor) / 1000;
           timedReviews += 1;
         }
       }
